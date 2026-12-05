@@ -20,6 +20,7 @@ type GenerateInput = {
   stats: Map<string, MemberStats>;
   availableCourts?: number[];
   now?: number;
+  random?: () => number;
 };
 
 type Candidate = {
@@ -100,7 +101,6 @@ export function accumulatedWaitingMinutes(
 
 const ALL_COURTS: number[] = DEFAULT_COURTS.map((court) => court.court_number);
 const GROUP_POOL_SIZE = 12;
-const EARLY_CHECK_IN_WINDOW_MS = 30 * 60 * 1000;
 const TODAY_GAMES_WEIGHT = 10000;
 const QUEUE_RANK_WEIGHT = 100;
 const GROUP_REPEAT_WEIGHT = 4000;
@@ -233,8 +233,8 @@ function bestGroup(
   const lowestGameCandidates = candidates.filter((candidate) => candidate.priorityGames === minGames);
   const required = [...lowestGameCandidates]
     .sort((a, b) => {
-      if (b.waitingMinutes !== a.waitingMinutes) return b.waitingMinutes - a.waitingMinutes;
-      return a.checkedInAt.localeCompare(b.checkedInAt);
+      if (a.checkedInAt !== b.checkedInAt) return a.checkedInAt.localeCompare(b.checkedInAt);
+      return b.waitingMinutes - a.waitingMinutes;
     })
     .slice(0, Math.min(2, lowestGameCandidates.length));
   const requiredIds = new Set(required.map((candidate) => candidate.profile.id));
@@ -257,9 +257,10 @@ function bestGroup(
     .map((group) => ({
       group,
       score: scoreGroup(group, partnerCounts, opponentCounts),
+      gamesTotal: group.reduce((sum, candidate) => sum + candidate.priorityGames, 0),
       checkInRankTotal: checkInRankTotal(group)
     }))
-    .sort((a, b) => a.score - b.score || a.checkInRankTotal - b.checkInRankTotal)[0]?.group ?? [];
+    .sort((a, b) => a.gamesTotal - b.gamesTotal || a.checkInRankTotal - b.checkInRankTotal || a.score - b.score)[0]?.group ?? [];
 }
 
 function isEligibleProfile(profile: Profile) {
@@ -372,13 +373,7 @@ function waitingCandidates({
   }
   const eligibleMemberIds = [...attendanceByMemberId.keys()]
     .filter((memberId) => !occupiedPlayers.has(memberId));
-  const firstCheckIn = Math.min(...[...attendanceByMemberId.values()]
-    .filter((attendance) => {
-      const profile = profileById.get(attendance.member_id);
-      return profile && isEligibleProfile(profile);
-    })
-    .map((attendance) => new Date(attendance.checked_in_at).getTime())
-    .filter(Number.isFinite));
+
 
   return eligibleMemberIds
     .map((memberId) => profileById.get(memberId))
@@ -402,8 +397,7 @@ function waitingCandidates({
     })
     .map((candidate) => ({
       ...candidate,
-      priorityGames: candidate.todayGames -
-        (new Date(candidate.checkedInAt).getTime() - firstCheckIn < EARLY_CHECK_IN_WINDOW_MS ? 1 : 0)
+      priorityGames: candidate.todayGames
     }))
     .map((candidate, _index, rows) => ({
       ...candidate,
@@ -413,8 +407,8 @@ function waitingCandidates({
     }))
     .sort((a, b) => {
       if (a.priorityGames !== b.priorityGames) return a.priorityGames - b.priorityGames;
-      if (b.waitingMinutes !== a.waitingMinutes) return b.waitingMinutes - a.waitingMinutes;
-      return a.checkedInAt.localeCompare(b.checkedInAt);
+      if (a.checkedInAt !== b.checkedInAt) return a.checkedInAt.localeCompare(b.checkedInAt);
+      return b.waitingMinutes - a.waitingMinutes;
     })
     .map((candidate, queueRank) => ({ ...candidate, queueRank }));
 }
@@ -468,14 +462,35 @@ export function selectReplacement(
     };
   }).sort((a, b) =>
     a.candidate.priorityGames - b.candidate.priorityGames ||
-    b.candidate.waitingMinutes - a.candidate.waitingMinutes ||
     a.candidate.checkedInAt.localeCompare(b.candidate.checkedInAt) ||
+    b.candidate.waitingMinutes - a.candidate.waitingMinutes ||
     a.score.genderPenalty - b.score.genderPenalty ||
     a.repeats - b.repeats ||
     a.score.partnerRepeat - b.score.partnerRepeat ||
     a.score.balance - b.score.balance ||
     a.candidate.profile.id.localeCompare(b.candidate.profile.id)
   )[0].candidate.profile.id;
+}
+
+function avoidRepeatedGroup(group: Candidate[], candidates: Candidate[], playedGroups: Set<string>, random: () => number) {
+  const groupKey = (members: Candidate[]) => members.map((member) => member.profile.id).sort().join(":");
+  if (!playedGroups.has(groupKey(group))) return group;
+
+  const groupIds = new Set(group.map((member) => member.profile.id));
+  const alternatives = candidates.filter((candidate) => !groupIds.has(candidate.profile.id));
+  if (!alternatives.length) return group;
+
+  // Choose a random outgoing player; prefer the highest-priority replacement
+  // that does not produce another previously played group.
+  const start = Math.floor(random() * group.length) % group.length;
+  for (let offset = 0; offset < group.length; offset += 1) {
+    const index = (start + offset) % group.length;
+    for (const alternative of alternatives) {
+      const replacement = group.map((candidate, i) => i === index ? alternative : candidate);
+      if (!playedGroups.has(groupKey(replacement))) return replacement;
+    }
+  }
+  return group;
 }
 
 export function generateMatches(input: GenerateInput): GeneratedMatch[] {
@@ -485,11 +500,16 @@ export function generateMatches(input: GenerateInput): GeneratedMatch[] {
 
   const { partnerCounts, opponentCounts, matchupCounts } = buildHistory(matches, players);
   const generated: GeneratedMatch[] = [];
+  const playedGroups = new Set(matches
+    .filter((match) => match.meeting_id === meetingId && match.status === "finished")
+    .map((match) => players.filter((player) => player.match_id === match.id).map((player) => player.member_id).sort())
+    .filter((ids) => ids.length === 4 && new Set(ids).size === 4)
+    .map((ids) => ids.join(":")));
   const nextRound = Math.max(0, ...matches.filter((match) => match.meeting_id === meetingId).map((match) => match.round_number)) + 1;
   const slots = Math.min(availableCourts.length, Math.floor(candidates.length / 4));
 
   for (let slot = 0; slot < slots; slot += 1) {
-    const group = bestGroup(candidates, partnerCounts, opponentCounts);
+    const group = avoidRepeatedGroup(bestGroup(candidates, partnerCounts, opponentCounts), candidates, playedGroups, input.random ?? Math.random);
     if (group.length < 4) break;
 
     const pairing = bestPairing(group, partnerCounts, matchupCounts);

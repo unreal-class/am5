@@ -2020,6 +2020,30 @@ export function Am5App() {
     });
   }
 
+  function cancelMatchAssignment(match: Match) {
+    setConfirmDialog({
+      title: "경기 배정을 취소하고 다시 배정하시겠습니까?",
+      message: "이 경기의 배정이 삭제되고 출석 중인 선수를 기준으로 자동 배정합니다. 같은 대진이 다시 배정될 수도 있습니다.",
+      confirmLabel: "배정 취소 후 재배정",
+      onConfirm: async () => {
+        setBusy(true);
+        try {
+          const body = await memberFetch("/api/member/matches/cancel", {
+            method: "POST", body: JSON.stringify({ matchId: match.id })
+          });
+          await loadData();
+          showToast(body.assignmentWarning
+            ? `배정을 취소했습니다. 자동 재배정 보류: ${body.assignmentWarning}`
+            : `배정을 취소하고 ${body.assignedMatches?.length ?? 0}건을 배정했습니다.`);
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : "배정 취소에 실패했습니다.");
+        } finally {
+          setBusy(false);
+        }
+      }
+    });
+  }
+
   async function reconfigureMatch(match: Match) {
     setBusy(true);
     try {
@@ -2405,6 +2429,11 @@ export function Am5App() {
                 종료
               </button>
             </div>
+            {isAssignedInProgress(match) && match.team_a_score === null && match.team_b_score === null && (
+              <button className="full-button" disabled={busy} type="button" onClick={() => cancelMatchAssignment(match)}>
+                배정 취소 후 재배정
+              </button>
+            )}
             {canReconfigure && <p className="muted">누를 때마다 가능한 3개 팀 조합이 순환합니다. 원하는 구성에서 멈추면 그대로 확정됩니다.</p>}
             {canRecordResult && <ResultForm disabled={busy} match={match} onSave={saveResult} />}
           </>
@@ -3318,6 +3347,11 @@ export function Am5App() {
                               종료
                             </button>
                           </div>
+                          {isAssignedInProgress(match) && match.team_a_score === null && match.team_b_score === null && (
+                            <button className="full-button" disabled={busy} type="button" onClick={() => cancelMatchAssignment(match)}>
+                              배정 취소 후 재배정
+                            </button>
+                          )}
                           {canRecordResult && <ResultForm disabled={busy} match={match} onSave={saveResult} />}
                         </>
                       ) : (

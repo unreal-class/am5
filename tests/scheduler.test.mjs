@@ -89,7 +89,7 @@ test("mixed doubles rotate the two mixed pairings before reuse", () => {
   assert.equal(seen.size, 2);
 });
 
-test("re-entry preserves daily game counts and uses the latest check-in for the early bonus", () => {
+test("re-entry preserves daily game counts and uses the latest check-in", () => {
   const input = fixture(8);
   for (let round = 0; round < 3; round++) {
     addHistory(input, ["0", "1"], ["2", "3"]);
@@ -150,26 +150,18 @@ test("replacement never lets an early arrival get more than one game ahead", () 
   assert.equal(selectReplacement(input), "5");
 });
 
-test("early arrivals can be one game ahead, but not two", () => {
+test("later arrivals with fewer games take priority without an early arrival bonus", () => {
   const input = fixture(8);
   input.attendances.forEach((attendance, i) => { attendance.checked_in_at = at(i < 4 ? i : 30 + i - 4); });
   for (let i = 0; i < 4; i++) addHistory(input, [String(i), `outside-a-${i}`], [`outside-b-${i}`, `outside-c-${i}`]);
-  assert.deepEqual(members(generateMatches(input)).sort(), ["0", "1", "2", "3"]);
-  addHistory(input, ["0", "outside-d"], ["outside-e", "outside-f"]);
-  assert.ok(!members(generateMatches(input)).includes("0"));
+  assert.deepEqual(members(generateMatches(input)).sort(), ["4", "5", "6", "7"]);
 });
 
-test("the 30-minute cutoff is exact and applies after three games", () => {
-  const input = fixture(5);
-  input.attendances.forEach((attendance, i) => { attendance.checked_in_at = at(i === 4 ? 30 : i); });
-  for (let i = 0; i < 5; i++) {
-    for (let round = 0; round < (i === 4 ? 3 : 4); round++) {
-      addHistory(input, [String(i), `outside-a-${i}-${round}`], [`outside-b-${i}-${round}`, `outside-c-${i}-${round}`]);
-    }
-  }
-  assert.deepEqual(members(generateMatches(input)).sort(), ["0", "1", "2", "3"]);
-  input.attendances[4].checked_in_at = at(29);
-  assert.ok(members(generateMatches(input)).includes("4"));
+test("replacement favors fewer games even when that player arrived later", () => {
+  const input = vacancyFixture();
+  input.attendances[5].checked_in_at = at(40);
+  addHistory(input, ["4", "x"], ["y", "z"]);
+  assert.equal(selectReplacement(input), "5");
 });
 
 test("replacement breaks attendance ties using the fixed teams' mixed doubles fit", () => {
@@ -216,7 +208,7 @@ test("waiting time starts at the first completed match and accumulates between l
   assert.equal(accumulatedWaitingMinutes("0", reentered, input.matches, input.players, "today", new Date(at(60)).getTime()), 10);
 });
 
-test("replacement recalculates accumulated waiting from each candidate's completed games", () => {
+test("replacement prefers earlier attendance over accumulated waiting when game counts match", () => {
   const input = vacancyFixture();
   input.attendances[4].checked_in_at = at(31);
   input.attendances[5].checked_in_at = at(30);
@@ -227,7 +219,41 @@ test("replacement recalculates accumulated waiting from each candidate's complet
     started_at: at(50), ended_at: at(51)
   });
 
-  assert.equal(selectReplacement(input), "4", "28 minutes currently waiting beats 9 minutes");
+  assert.equal(selectReplacement(input), "5", "earlier attendance takes priority over longer waiting");
   input.matches[1].ended_at = at(59);
-  assert.equal(selectReplacement(input), "5", "a newly completed game resets current waiting time");
+  assert.equal(selectReplacement(input), "5", "earlier attendance remains preferred");
+});
+
+ test("new match selects earlier arrivals when game counts match despite waiting differences", () => {
+  const input = fixture(5);
+  for (let i = 0; i < 5; i++) {
+    addHistory(input, [String(i), `a-${i}`], [`b-${i}`, `c-${i}`], { started_at: at(40), ended_at: at(i === 4 ? 41 : 55) });
+  }
+  assert.deepEqual(members(generateMatches(input)).sort(), ["0", "1", "2", "3"]);
+});
+
+ test("repeated four-player group replaces one random player with a waiting member", () => {
+  const input = fixture(5);
+  addHistory(input, ["0", "1"], ["2", "3"]);
+  addHistory(input, ["4", "x"], ["y", "z"]);
+  input.random = () => 0.5;
+  const selected = members(generateMatches(input));
+  assert.deepEqual(selected.sort(), ["0", "1", "3", "4"]);
+});
+
+test("repeated group stays intact when no substitute is available", () => {
+  const input = fixture(4);
+  addHistory(input, ["0", "1"], ["2", "3"]);
+  assert.deepEqual(members(generateMatches(input)).sort(), ["0", "1", "2", "3"]);
+});
+
+test("replacement avoids another previously played group when possible", () => {
+  const input = fixture(6);
+  addHistory(input, ["0", "1"], ["2", "3"]);
+  addHistory(input, ["0", "1"], ["3", "4"]);
+  for (const id of ["2", "4", "5"]) addHistory(input, [id, "x"], ["y", "z"]);
+  input.random = () => 0.5;
+  const selected = members(generateMatches(input)).sort();
+  assert.notDeepEqual(selected, ["0", "1", "2", "3"]);
+  assert.notDeepEqual(selected, ["0", "1", "3", "4"]);
 });
