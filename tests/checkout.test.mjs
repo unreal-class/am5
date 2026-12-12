@@ -23,13 +23,16 @@ function client(db) {
     },
     from(table) {
       let columns = "*", single = false, inserted;
+      let limit = table === "match_players" ? 1000 : undefined;
       const filters = [], values = [], ordering = [];
       const bind = (value) => { values.push(value); return `$${values.length}`; };
       const query = {
         select(value = "*") { columns = value; return query; },
         eq(key, value) { filters.push(`${key} = ${bind(value)}`); return query; },
+        gt(key, value) { filters.push(`${key} > ${bind(value)}`); return query; },
         in(key, list) { filters.push(`${key} in (${list.map(bind).join(",")})`); return query; },
         order(key, options) { ordering.push(`${key} ${options.ascending ? "asc" : "desc"}`); return query; },
+        limit(value) { limit = value; return query; },
         insert(rows) { inserted = Array.isArray(rows) ? rows : [rows]; return query; },
         single() { single = true; return query; },
         async then(resolve, reject) {
@@ -39,7 +42,7 @@ function client(db) {
               const keys = Object.keys(inserted[0]);
               sql = `insert into ${table} (${keys.join(",")}) values ${inserted.map((row) => `(${keys.map((key) => bind(row[key])).join(",")})`).join(",")} returning ${columns}`;
             } else {
-              sql = `select ${columns} from ${table}${filters.length ? ` where ${filters.join(" and ")}` : ""}${ordering.length ? ` order by ${ordering.join(",")}` : ""}`;
+              sql = `select ${columns} from ${table}${filters.length ? ` where ${filters.join(" and ")}` : ""}${ordering.length ? ` order by ${ordering.join(",")}` : ""}${limit === undefined ? "" : ` limit ${bind(limit)}`}`;
             }
             const result = await db.query(sql, values);
             // PostgREST serializes PostgreSQL timestamps as JSON strings.
@@ -119,6 +122,48 @@ test("without a substitute, checkout preserves three players; later arrival fill
   assert.equal((await roster()).find((row) => row.member_id === uuid(5)).team, "A");
   assert.equal((await db.query("select * from matches")).rows.length, 1, "vacancy gets a player before a new four-person match");
   await db.query("update matches set ended_at = now() where id = $1", [uuid(200)]);
+});
+
+test("reassignment fills an active vacancy when its roster falls beyond the first page", async (t) => {
+  const { db, assign, roster } = await setup(t);
+  await db.query("delete from match_players where match_id = $1 and member_id = $2", [uuid(200), uuid(1)]);
+  await db.query("update attendances set checked_out_at = now() where member_id = $1", [uuid(1)]);
+  await db.query("update match_players set id = ('ffffffff-ffff-ffff-ffff-' || right(member_id::text, 12))::uuid");
+  await db.query(`
+    insert into matches (id, meeting_id, court_number, round_number, status)
+    select lpad(n::text, 32, '0')::uuid, $1, 1, n, 'finished' from generate_series(1001, 1250) as n
+  `, [uuid(100)]);
+  await db.query(`
+    insert into match_players (id, match_id, member_id, team)
+    select lpad((n * 4 + member)::text, 32, '0')::uuid, lpad(n::text, 32, '0')::uuid,
+      lpad(member::text, 32, '0')::uuid, case when member <= 2 then 'A' else 'B' end
+    from generate_series(1001, 1250) as n cross join generate_series(1, 4) as member
+  `);
+
+  const assigned = await assign();
+  assert.equal(assigned.length, 1);
+  assert.equal(assigned[0].id, uuid(200));
+  assert.deepEqual((await roster()).map(({ member_id, team }) => [member_id, team]), [
+    [uuid(2), "A"], [uuid(3), "B"], [uuid(4), "B"], [uuid(5), "A"]
+  ]);
+});
+
+test("targeted filling adds the only waiting player to the selected match and preserves its existing teams", async (t) => {
+  const { db, admin, roster } = await setup(t);
+  await db.query("delete from match_players where member_id = $1", [uuid(4)]);
+  await db.query("update attendances set checked_out_at = now() where member_id = $1", [uuid(4)]);
+  await db.query(`insert into matches (id, meeting_id, court_number, round_number, status)
+    values ($1, $2, 2, 0, 'scheduled')`, [uuid(201), uuid(100)]);
+  const previous = await roster();
+
+  const options = { admin, meetingId: uuid(100), currentUserId: uuid(1), vacancyMatchId: uuid(200) };
+  const [assigned] = await autoAssignMatches(options);
+  assert.equal(assigned.id, uuid(200));
+  const updatedRoster = await roster();
+  assert.deepEqual(updatedRoster.slice(0, 3), previous);
+  assert.equal(updatedRoster[3].member_id, uuid(5));
+  assert.equal(updatedRoster[3].team, "B");
+  assert.deepEqual(await autoAssignMatches(options), []);
 });
 
 test("repeated departures retain the other seats and multiple vacancies remain fillable", async (t) => {

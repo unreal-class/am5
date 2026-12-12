@@ -59,6 +59,7 @@ import { buildStats, getRankings } from "@/lib/stats";
 import { accumulatedWaitingMinutes } from "@/lib/scheduler";
 import { hasSupabaseConfig, supabase } from "@/lib/supabase";
 import { buildWaitingMemberRows } from "@/lib/waiting-list";
+import { loadMatchPlayers } from "@/lib/match-players";
 
 type Tab = "today" | "results" | "records" | "ranking" | "me" | "admin" | "members" | "monitor" | "operations" | "test" | "courts";
 type LivePage = "current" | "matches" | "players";
@@ -1522,13 +1523,13 @@ export function Am5App() {
       return;
     }
 
-    const [profileResponse, meetingsResponse, attendanceResponse, courtResponse, matchesResponse, playerResponse] = await Promise.all([
+    const [profileResponse, meetingsResponse, attendanceResponse, courtResponse, matchesResponse, players] = await Promise.all([
       supabase.from("profiles").select("*").order("display_name", { ascending: true }),
       supabase.from("meetings").select("*").order("meeting_date", { ascending: false }),
       supabase.from("attendances").select("*").order("checked_in_at", { ascending: false }),
       supabase.from("courts").select("*").order("court_number", { ascending: true }),
       supabase.from("matches").select("*").order("created_at", { ascending: false }),
-      supabase.from("match_players").select("*")
+      loadMatchPlayers(supabase)
     ]);
 
     if (profileResponse.error) throw profileResponse.error;
@@ -1551,13 +1552,12 @@ export function Am5App() {
       setCourts((courtResponse.data ?? []) as Court[]);
     }
     if (matchesResponse.error) throw matchesResponse.error;
-    if (playerResponse.error) throw playerResponse.error;
 
     setProfiles((profileResponse.data ?? []) as Profile[]);
     setMeetings((meetingsResponse.data ?? []) as Meeting[]);
     setAttendances((attendanceResponse.data ?? []) as Attendance[]);
     setMatches((matchesResponse.data ?? []) as Match[]);
-    setMatchPlayers((playerResponse.data ?? []) as MatchPlayer[]);
+    setMatchPlayers(players);
   }, []);
 
   const hydrate = useCallback(async () => {
@@ -2020,6 +2020,24 @@ export function Am5App() {
     });
   }
 
+  async function fillMatchVacancy(match: Match) {
+    setBusy(true);
+    try {
+      const body = await memberFetch("/api/member/matches/fill", {
+        method: "POST",
+        body: JSON.stringify({ matchId: match.id })
+      });
+      await loadData();
+      showToast(body.filled
+        ? "대기자를 빈자리에 배정했습니다."
+        : "충원 가능한 대기자가 없거나 빈자리가 이미 채워졌습니다.");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "대기자 충원에 실패했습니다.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function cancelMatchAssignment(match: Match) {
     setConfirmDialog({
       title: "경기 배정을 취소하고 다시 배정하시겠습니까?",
@@ -2429,6 +2447,11 @@ export function Am5App() {
                 종료
               </button>
             </div>
+            {isWaitingForPlayers(match) && (
+              <button className="full-button" disabled={busy} type="button" onClick={() => fillMatchVacancy(match)}>
+                대기자 충원
+              </button>
+            )}
             {isAssignedInProgress(match) && match.team_a_score === null && match.team_b_score === null && (
               <button className="full-button" disabled={busy} type="button" onClick={() => cancelMatchAssignment(match)}>
                 배정 취소 후 재배정
@@ -3347,6 +3370,11 @@ export function Am5App() {
                               종료
                             </button>
                           </div>
+                          {isWaitingForPlayers(match) && (
+                            <button className="full-button" disabled={busy} type="button" onClick={() => fillMatchVacancy(match)}>
+                              대기자 충원
+                            </button>
+                          )}
                           {isAssignedInProgress(match) && match.team_a_score === null && match.team_b_score === null && (
                             <button className="full-button" disabled={busy} type="button" onClick={() => cancelMatchAssignment(match)}>
                               배정 취소 후 재배정

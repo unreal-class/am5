@@ -1,6 +1,7 @@
 import { courtName, type Attendance, type Court, type Match, type MatchPlayer, type Meeting, type Profile } from "@/lib/models";
 import { generateMatches, selectReplacement } from "@/lib/scheduler";
 import { buildStats } from "@/lib/stats";
+import { loadMatchPlayers } from "@/lib/match-players";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 export type AssignedMatchSummary = {
@@ -21,22 +22,24 @@ export type CheckoutReassignResult = {
 export async function autoAssignMatches({
   admin,
   meetingId,
-  currentUserId
+  currentUserId,
+  vacancyMatchId
 }: {
   admin: SupabaseClient;
   meetingId: string;
   currentUserId: string;
+  vacancyMatchId?: string;
 }) {
-  const [profilesResult, meetingsResult, attendancesResult, matchesResult, playersResult, courtsResult] = await Promise.all([
+  const [profilesResult, meetingsResult, attendancesResult, matchesResult, players, courtsResult] = await Promise.all([
     admin.from("profiles").select("*").order("display_name", { ascending: true }),
     admin.from("meetings").select("*"),
     admin.from("attendances").select("*").eq("meeting_id", meetingId),
     admin.from("matches").select("*"),
-    admin.from("match_players").select("*"),
+    loadMatchPlayers(admin),
     admin.from("courts").select("*").order("court_number", { ascending: true })
   ]);
 
-  for (const result of [profilesResult, meetingsResult, attendancesResult, matchesResult, playersResult, courtsResult]) {
+  for (const result of [profilesResult, meetingsResult, attendancesResult, matchesResult, courtsResult]) {
     if (result.error) {
       throw result.error;
     }
@@ -46,7 +49,6 @@ export async function autoAssignMatches({
   const meetings = (meetingsResult.data ?? []) as Meeting[];
   const attendances = (attendancesResult.data ?? []) as Attendance[];
   const matches = (matchesResult.data ?? []) as Match[];
-  const players = (playersResult.data ?? []) as MatchPlayer[];
   const courts = (courtsResult.data ?? []) as Court[];
   // Every candidate in this assignment run is compared at the same fresh
   // server timestamp. A new run always takes a new timestamp and recalculates.
@@ -56,9 +58,13 @@ export async function autoAssignMatches({
   const profileById = new Map(profiles.map((profile) => [profile.id, profile]));
   const assignedMatches: AssignedMatchSummary[] = [];
   // Preserve each existing team and fill vacancies before creating new games.
-  for (const match of matches
+  const fillableMatches = matches
     .filter((row) => row.meeting_id === meetingId && !row.ended_at && (row.status === "scheduled" || row.status === "in_progress"))
-    .sort((a, b) => a.round_number - b.round_number || a.court_number - b.court_number)) {
+    .filter((row) => !vacancyMatchId || row.id === vacancyMatchId)
+    .sort((a, b) => a.round_number - b.round_number || a.court_number - b.court_number);
+  if (vacancyMatchId && !fillableMatches.length) throw new Error("충원할 수 있는 경기가 아닙니다.");
+
+  for (const match of fillableMatches) {
     let filled = false;
     for (const team of ["A", "B"] as const) {
       while (players.filter((row) => row.match_id === match.id && row.team === team).length < 2) {
@@ -70,7 +76,7 @@ export async function autoAssignMatches({
         const { data: player, error } = await admin.rpc("fill_match_vacancy", {
           p_match_id: match.id, p_member_id: replacementId, p_team: team
         });
-        if (error) throw new Error(error.message);
+        if (error) throw new Error(`${courtName(match.court_number)} ${team}팀 충원 실패. ${error.message}`);
         if (!player) throw new Error("경기 배정 상태가 변경되었습니다. 다시 시도해주세요.");
         players.push(player as MatchPlayer);
         filled = true;
@@ -87,6 +93,8 @@ export async function autoAssignMatches({
       });
     }
   }
+  if (vacancyMatchId) return assignedMatches;
+
   const generated = generateMatches({
     meetingId,
     profiles,
